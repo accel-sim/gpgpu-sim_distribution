@@ -60,6 +60,8 @@ enum cache_request_status {
   // are unchanged. (Name distinct from write_allocate_policy_t::WRITE_ALLOCATE
   // to avoid collision.)
   WRITE_ALLOCATED,
+  // Supplementary accounting bucket for writes to a tag-matched dirty line.
+  WRITE_TO_DIRTY_BLOCK,
   NUM_CACHE_REQUEST_STATUS
 };
 

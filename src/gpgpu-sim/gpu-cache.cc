@@ -57,7 +57,8 @@ class tag_array_force_miss_scope {
 const char *cache_request_status_str(enum cache_request_status status) {
   static const char *static_cache_request_status_str[] = {
       "HIT",         "HIT_RESERVED", "MISS",           "RESERVATION_FAIL",
-      "SECTOR_MISS", "MSHR_HIT",     "WRITE_ALLOCATED"};
+      "SECTOR_MISS", "MSHR_HIT",     "WRITE_ALLOCATED",
+      "WRITE_TO_DIRTY_BLOCK"};
 
   assert(sizeof(static_cache_request_status_str) / sizeof(const char *) ==
          NUM_CACHE_REQUEST_STATUS);
@@ -978,11 +979,11 @@ void cache_stats::print_stats(FILE *fout, unsigned long long streamID,
                 m_stats.at(streamid)[type][status]);
 
         if (status != RESERVATION_FAIL && status != MSHR_HIT &&
-            status != WRITE_ALLOCATED)
+            status != WRITE_ALLOCATED && status != WRITE_TO_DIRTY_BLOCK)
           // MSHR_HIT is a special type of SECTOR_MISS
           // so its already included in the SECTOR_MISS.
-          // WRITE_ALLOCATE is a supplementary bucket (the access is also
-          // counted as MISS), so it must NOT be added to TOTAL_ACCESS.
+          // WRITE_ALLOCATED and WRITE_TO_DIRTY_BLOCK are supplementary
+          // buckets, so they must NOT be added to TOTAL_ACCESS.
           total_access[type] += m_stats.at(streamid)[type][status];
       }
     }
@@ -2042,6 +2043,14 @@ enum cache_request_status data_cache::access(new_addr_type addr, mem_fetch *mf,
   unsigned cache_index = (unsigned)-1;
   enum cache_request_status probe_status =
       m_tag_array->probe(block_addr, cache_index, mf, mf->is_write(), true);
+  if (wr && (probe_status == HIT || probe_status == HIT_RESERVED ||
+             probe_status == SECTOR_MISS) &&
+      m_tag_array->get_block(cache_index)->is_modified_line()) {
+    m_stats.inc_stats(mf->get_access_type(), WRITE_TO_DIRTY_BLOCK,
+                      mf->get_streamID());
+    m_stats.inc_stats_pw(mf->get_access_type(), WRITE_TO_DIRTY_BLOCK,
+                         mf->get_streamID());
+  }
   enum cache_request_status access_status =
       process_tag_probe(wr, probe_status, addr, cache_index, mf, time, events);
   m_stats.inc_stats(mf->get_access_type(),
