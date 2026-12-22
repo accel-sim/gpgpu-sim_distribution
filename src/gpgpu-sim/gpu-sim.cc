@@ -751,9 +751,9 @@ void gpgpu_sim_config::reg_options(option_parser_t opp) {
   option_parser_register(opp, "-gpgpu_flush_l1_cache", OPT_BOOL,
                          &gpgpu_flush_l1_cache,
                          "Flush L1 cache at the end of each kernel call", "0");
-  option_parser_register(opp, "-gpgpu_flush_l2_cache", OPT_BOOL,
-                         &gpgpu_flush_l2_cache,
-                         "Flush L2 cache at the end of each kernel call", "0");
+  option_parser_register(
+      opp, "-gpgpu_flush_l2_cache", OPT_BOOL, &gpgpu_flush_l2_cache,
+      "Invalidate L2 cache at the end of each kernel call", "0");
   option_parser_register(
       opp, "-gpgpu_deadlock_detect", OPT_BOOL, &gpu_deadlock_detect,
       "Stop the simulation at deadlock (1=on (default), 0=off)", "1");
@@ -2432,11 +2432,13 @@ void gpgpu_sim::cycle() {
       if (all_threads_complete && !m_memory_config->m_L2_config.disabled()) {
         printf("Flushed L2 caches...\n");
         if (m_memory_config->m_L2_config.get_num_lines()) {
-          int dlc = 0;
-          for (unsigned i = 0; i < m_memory_config->m_n_mem; i++) {
-            dlc = m_memory_sub_partition[i]->flushL2();
-            assert(dlc == 0);  // TODO: need to model actual writes to DRAM here
-            printf("Dirty lines flushed from L2 %d is %d\n", i, dlc);
+          // Invalidate every line, clean and dirty, so the next kernel starts
+          // with a cold L2, as -gpgpu_flush_l1_cache does for L1. One L2 slice
+          // per memory sub-partition, not per memory channel. Writing dirty
+          // lines back to DRAM is not modeled.
+          for (unsigned i = 0; i < m_memory_config->m_n_mem_sub_partition;
+               i++) {
+            m_memory_sub_partition[i]->invalidateL2();
           }
         }
       }
