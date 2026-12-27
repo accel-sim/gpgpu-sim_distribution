@@ -40,6 +40,8 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "memory.h"
 
@@ -309,6 +311,27 @@ class ptx_thread_info {
 
   const ptx_version &get_ptx_version() const;
   void set_reg(const symbol *reg, const ptx_reg_t &value);
+  void checkpoint_igpu_region(
+      address_type recovery_pc,
+      const std::vector<address_type> &reconvergence_chain,
+      const std::set<const symbol *> &live_in_registers);
+  void invalidate_igpu_checkpoint() { m_igpu_checkpoint_valid = false; }
+  bool recover_igpu_region();
+  unsigned long long get_igpu_checkpoint_bytes() const {
+    return m_igpu_checkpoint_valid
+               ? static_cast<unsigned long long>(m_igpu_checkpoint_regs.size()) *
+                     sizeof(ptx_reg_t)
+               : 0;
+  }
+  address_type get_igpu_recovery_pc() const { return m_igpu_recovery_pc; }
+  address_type get_igpu_reconvergence_pc() const {
+    return m_igpu_reconvergence_chain.empty()
+               ? (address_type)-1
+               : m_igpu_reconvergence_chain.front();
+  }
+  const std::vector<address_type> &get_igpu_reconvergence_chain() const {
+    return m_igpu_reconvergence_chain;
+  }
   void print_reg_thread(char *fname);
   void resume_reg_thread(char *fname, symbol_table *symtab);
   ptx_reg_t get_reg(const symbol *reg);
@@ -512,6 +535,10 @@ class ptx_thread_info {
   std::list<reg_map_t> m_debug_trace_regs_modified;
   std::list<reg_map_t> m_debug_trace_regs_read;
   bool m_enable_debug_trace;
+  std::vector<std::pair<const symbol *, ptx_reg_t>> m_igpu_checkpoint_regs;
+  address_type m_igpu_recovery_pc;
+  std::vector<address_type> m_igpu_reconvergence_chain;
+  bool m_igpu_checkpoint_valid;
 
   std::stack<class operand_info, std::vector<operand_info> > m_breakaddrs;
 };

@@ -641,6 +641,10 @@ void function_info::do_pdom() {
   }
   find_postdominators();
   find_ipostdominators();
+  if (gpgpu_ctx->the_gpgpusim->g_the_gpu_config &&
+      gpgpu_ctx->the_gpgpusim->g_the_gpu_config->is_igpu_enabled()) {
+    analyze_igpu_liveness();
+  }
   if (g_debug_execution >= 50) {
     print_postdominators();
     print_ipostdominators();
@@ -657,6 +661,126 @@ void function_info::do_pdom() {
   fflush(stdout);
   m_assembled = true;
 }
+
+void function_info::analyze_igpu_liveness() {
+  typedef std::set<const symbol *> register_set;
+  std::vector<register_set> definitions(m_basic_blocks.size());
+  std::vector<register_set> uses(m_basic_blocks.size());
+
+  const auto collect_registers = [](const operand_info &operand,
+                                    register_set &registers) {
+    if (!operand.is_valid()) return;
+    if (operand.has_vector_symbol_storage()) {
+      for (unsigned i = 0; i < 8; ++i) {
+        const symbol *reg = operand.get_vector_symbol(i);
+        if (reg && reg->is_reg()) registers.insert(reg);
+      }
+    } else if (operand.is_memory_operand()) {
+      const symbol *reg = operand.get_memory_symbol();
+      if (reg && reg->is_reg()) registers.insert(reg);
+    } else if (operand.is_reg()) {
+      registers.insert(operand.get_symbol());
+    }
+  };
+
+  for (ptx_instruction *instruction : m_instructions) {
+    if (instruction->is_label()) continue;
+    basic_block_t *block = instruction->get_bb();
+    if (!block || block->is_exit) continue;
+
+    register_set &block_defs = definitions[block->bb_id];
+    register_set &block_uses = uses[block->bb_id];
+    const int opcode = instruction->get_opcode();
+    const bool has_destination =
+        opcode != BRA_OP && opcode != BRX_OP && opcode != RET_OP &&
+        opcode != RETP_OP && opcode != EXIT_OP && opcode != BREAK_OP &&
+        opcode != CALL_OP && opcode != CALLP_OP && opcode != ST_OP &&
+        opcode != MMA_ST_OP && opcode != BAR_OP && opcode != MEMBAR_OP &&
+        opcode != SSY_OP && opcode != BREAKADDR_OP && opcode != TRAP_OP &&
+        opcode != NOP_OP && opcode != PREFETCH_OP && opcode != PREFETCHU_OP;
+
+    for (unsigned i = 0; i < instruction->get_num_operands(); ++i) {
+      register_set operand_registers;
+      collect_registers(instruction->operand_lookup(i), operand_registers);
+      const bool is_destination = i == 0 && has_destination;
+      register_set &target = is_destination ? block_defs : block_uses;
+      if (is_destination) {
+        for (const symbol *reg : operand_registers) block_defs.insert(reg);
+        if (instruction->has_pred()) {
+          block_uses.insert(operand_registers.begin(),
+                            operand_registers.end());
+        }
+      } else {
+        target.insert(operand_registers.begin(), operand_registers.end());
+      }
+    }
+
+    if (instruction->has_pred()) {
+      collect_registers(instruction->get_pred(), block_uses);
+    }
+
+    if ((instruction->has_memory_write() && opcode != ST_OP) ||
+        opcode == ATOM_OP ||
+        opcode == RED_OP || opcode == CALL_OP || opcode == CALLP_OP ||
+        opcode == BAR_OP || opcode == MEMBAR_OP || opcode == MMA_OP ||
+        opcode == MMA_LD_OP || opcode == MMA_ST_OP) {
+      block->igpu_idempotent = false;
+    }
+  }
+
+  bool changed;
+  do {
+    changed = false;
+    for (int i = static_cast<int>(m_basic_blocks.size()) - 2; i >= 0; --i) {
+      basic_block_t *block = m_basic_blocks[i];
+      register_set live_out;
+      for (int successor : block->successor_ids) {
+        const register_set &successor_live_in =
+            m_basic_blocks[successor]->igpu_live_in;
+        live_out.insert(successor_live_in.begin(), successor_live_in.end());
+      }
+
+      register_set live_in = uses[i];
+      for (const symbol *reg : live_out) {
+        if (definitions[i].find(reg) == definitions[i].end())
+          live_in.insert(reg);
+      }
+
+      if (live_out != block->igpu_live_out ||
+          live_in != block->igpu_live_in) {
+        block->igpu_live_out.swap(live_out);
+        block->igpu_live_in.swap(live_in);
+        changed = true;
+      }
+    }
+  } while (changed);
+
+  for (basic_block_t *block : m_basic_blocks) {
+    if (block->is_exit || !block->ptx_begin) continue;
+    block->igpu_recovery_pc = block->ptx_begin->get_PC();
+    const int reconvergence_id = block->immediatepostdominator_id;
+    if (reconvergence_id >= 0 &&
+        static_cast<size_t>(reconvergence_id) < m_basic_blocks.size()) {
+      basic_block_t *reconvergence = m_basic_blocks[reconvergence_id];
+      if (reconvergence->ptx_begin) {
+        block->igpu_reconvergence_pc = reconvergence->ptx_begin->get_PC();
+      }
+    }
+
+    std::set<int> visited;
+    int postdominator_id = reconvergence_id;
+    while (postdominator_id >= 0 &&
+           static_cast<size_t>(postdominator_id) < m_basic_blocks.size() &&
+           visited.insert(postdominator_id).second) {
+      basic_block_t *postdominator = m_basic_blocks[postdominator_id];
+      if (postdominator->is_exit || !postdominator->ptx_begin) break;
+      block->igpu_reconvergence_chain.push_back(
+          postdominator->ptx_begin->get_PC());
+      postdominator_id = postdominator->immediatepostdominator_id;
+    }
+  }
+}
+
 void intersect(std::set<int> &A, const std::set<int> &B) {
   // return intersection of A and B in A
   for (std::set<int>::iterator a = A.begin(); a != A.end();) {

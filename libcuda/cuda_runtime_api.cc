@@ -2829,7 +2829,7 @@ __host__ cudaError_t cudaIpcOpenMemHandle(void **devPtr,
   return g_last_cudaError = cudaErrorUnknown;
 }
 
-__host__ cudaError_t CUDARTAPI
+extern "C" __host__ cudaError_t CUDARTAPI
 cudaDestroyTextureObject(cudaTextureObject_t texObject) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
@@ -5555,7 +5555,7 @@ CUresult CUDAAPI cuPointerGetAttribute(void *data,
 #endif /* CUDART_VERSION >= 4000 */
 
 #if CUDART_VERSION >= 8000
-__host__ cudaError_t CUDARTAPI cudaCreateTextureObject(
+extern "C" __host__ cudaError_t CUDARTAPI cudaCreateTextureObject(
     cudaTextureObject_t *pTexObject, const cudaResourceDesc *pResDesc,
     const cudaTextureDesc *pTexDesc, const cudaResourceViewDesc *pResViewDesc) {
   if (g_debug_execution >= 3) {

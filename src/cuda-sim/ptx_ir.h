@@ -450,6 +450,7 @@ class operand_info {
     m_valid = true;
     m_type = memory_t;
     m_value.m_vector_symbolic = new const symbol *[8];
+    m_vector_symbolic_allocated = true;
     m_value.m_vector_symbolic[0] = addr1;
     m_value.m_vector_symbolic[1] = addr2;
     m_value.m_vector_symbolic[2] = NULL;
@@ -586,6 +587,7 @@ class operand_info {
     m_vector = true;
     m_type = vector_t;
     m_value.m_vector_symbolic = new const symbol *[8];
+    m_vector_symbolic_allocated = true;
     m_value.m_vector_symbolic[0] = s1;
     m_value.m_vector_symbolic[1] = s2;
     m_value.m_vector_symbolic[2] = s3;
@@ -614,6 +616,7 @@ class operand_info {
     m_vector = true;
     m_type = vector_t;
     m_value.m_vector_symbolic = new const symbol *[8];
+    m_vector_symbolic_allocated = true;
     m_value.m_vector_symbolic[0] = s1;
     m_value.m_vector_symbolic[1] = s2;
     m_value.m_vector_symbolic[2] = s3;
@@ -656,8 +659,14 @@ class operand_info {
     m_neg_pred = 0;
     m_is_return_var = 0;
     m_is_non_arch_reg = 0;
+    m_vector_symbolic_allocated = false;
+    m_memory_symbol = NULL;
   }
-  void make_memory_operand() { m_type = memory_t; }
+  void make_memory_operand() {
+    if (m_type == symbolic_t || m_type == reg_t || m_type == address_t)
+      m_memory_symbol = m_value.m_symbolic;
+    m_type = memory_t;
+  }
   void set_return() { m_is_return_var = true; }
   void set_immediate_addr() { m_immediate_address = true; }
   const std::string &name() const {
@@ -829,6 +838,13 @@ class operand_info {
   int get_int() const { return m_value.m_int; }
   int get_addr_offset() const { return m_addr_offset; }
   const symbol *get_symbol() const { return m_value.m_symbolic; }
+  const symbol *get_memory_symbol() const { return m_memory_symbol; }
+  bool has_vector_symbol_storage() const { return m_vector_symbolic_allocated; }
+  const symbol *get_vector_symbol(unsigned index) const {
+    if (index >= 8 || !m_vector_symbolic_allocated)
+      return NULL;
+    return m_value.m_vector_symbolic[index];
+  }
   void set_type(enum operand_type type) { m_type = type; }
   enum operand_type get_type() const { return m_type; }
   void set_neg_pred() {
@@ -882,6 +898,8 @@ class operand_info {
   } m_value;
 
   int m_addr_offset;
+  bool m_vector_symbolic_allocated;
+  const symbol *m_memory_symbol;
 
   bool m_neg_pred;
   bool m_is_return_var;
@@ -901,6 +919,9 @@ struct basic_block_t {
     is_exit = ex;
     immediatepostdominator_id = -1;
     immediatedominator_id = -1;
+    igpu_idempotent = true;
+    igpu_recovery_pc = -1;
+    igpu_reconvergence_pc = -1;
   }
 
   ptx_instruction *ptx_begin;
@@ -913,6 +934,12 @@ struct basic_block_t {
   std::set<int> Tmp_ids;
   int immediatepostdominator_id;
   int immediatedominator_id;
+  std::set<const symbol *> igpu_live_in;
+  std::set<const symbol *> igpu_live_out;
+  std::vector<address_type> igpu_reconvergence_chain;
+  address_type igpu_recovery_pc;
+  address_type igpu_reconvergence_pc;
+  bool igpu_idempotent;
   bool is_entry;
   bool is_exit;
   unsigned bb_id;
@@ -1061,7 +1088,7 @@ class ptx_instruction : public warp_inst_t {
   {
     m_basic_block = basic_block;
   }
-  basic_block_t *get_bb() { return m_basic_block; }
+  basic_block_t *get_bb() const { return m_basic_block; }
   void set_m_instr_mem_index(unsigned index) { m_instr_mem_index = index; }
   void set_PC(addr_t PC) { m_PC = PC; }
   addr_t get_PC() const { return m_PC; }
@@ -1299,6 +1326,7 @@ class function_info {
   // finding immediate postdominator blocks, using algorithm of
   // Muchnick's Adv. Compiler Design & Implemmntation Fig 7.15
   void find_ipostdominators();
+  void analyze_igpu_liveness();
   void print_ipostdominators();
   void do_pdom();  // function to call pdom analysis
 

@@ -1798,6 +1798,19 @@ void ptx_thread_info::ptx_exec_inst(warp_inst_t &inst, unsigned lane_id) {
          inst.pc);  // make sure timing model and functional model are in sync
   const ptx_instruction *pI = m_func_info->get_instruction(pc);
 
+  if (get_gpu()->get_config().is_igpu_enabled() && pI->get_bb() &&
+      pI->get_bb()->ptx_begin == pI) {
+    if (!pI->get_bb()->igpu_idempotent) {
+      invalidate_igpu_checkpoint();
+    } else {
+      checkpoint_igpu_region(pI->get_bb()->igpu_recovery_pc,
+                             pI->get_bb()->igpu_reconvergence_chain,
+                             pI->get_bb()->igpu_live_in);
+      m_core->set_igpu_recovery_pc(m_hw_wid,
+                                   pI->get_bb()->igpu_recovery_pc);
+    }
+  }
+
   set_npc(pc + pI->inst_size());
 
   try {

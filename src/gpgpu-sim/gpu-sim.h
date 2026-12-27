@@ -451,6 +451,9 @@ class gpgpu_sim_config : public power_config,
   void init() {
     if (!std::isfinite(intermittent_power_failure_rate) ||
         intermittent_power_failure_rate < 0 ||
+        (jgpu_enabled && intermittent_power_failure_rate <= 0) ||
+        (igpu_enabled && intermittent_power_failure_rate <= 0) ||
+        (jgpu_enabled && igpu_enabled) ||
         !std::isfinite(intermittent_power_checkpoint_bandwidth) ||
         intermittent_power_checkpoint_bandwidth <= 0 ||
         !std::isfinite(intermittent_power_checkpoint_energy_per_byte_cache) ||
@@ -463,7 +466,9 @@ class gpgpu_sim_config : public power_config,
         intermittent_power_outage_seconds < 0) {
       fprintf(stderr,
               "ERROR: invalid intermittent power parameters; rate, energy, "
-              "cache write time, and outage must be non-negative, and "
+              "cache write time, and outage must be non-negative; jGPU "
+              "and iGPU require a positive failure rate and cannot be "
+              "enabled together; and "
               "checkpoint bandwidth must be positive.\n");
       exit(1);
     }
@@ -497,6 +502,7 @@ class gpgpu_sim_config : public power_config,
   unsigned get_core_freq() const { return core_freq; }
   unsigned num_shader() const { return m_shader_config.num_shader(); }
   unsigned num_cluster() const { return m_shader_config.n_simt_clusters; }
+  bool is_igpu_enabled() const { return igpu_enabled; }
   unsigned get_max_concurrent_kernel() const { return max_concurrent_kernel; }
 
   /**
@@ -547,6 +553,10 @@ class gpgpu_sim_config : public power_config,
   bool gpu_deadlock_detect;
   double intermittent_power_failure_rate;
   unsigned intermittent_power_seed;
+  bool jgpu_enabled;
+  unsigned long long jgpu_checkpoint_aux_bytes_per_sm;
+  bool igpu_enabled;
+  unsigned long long igpu_checkpoint_pdom_bytes_per_sm;
   double intermittent_power_checkpoint_bandwidth;
   double intermittent_power_checkpoint_energy_per_byte_cache;
   double intermittent_power_checkpoint_energy_per_byte_register;
@@ -809,6 +819,7 @@ class gpgpu_sim : public gpgpu_t {
   unsigned long long m_power_failure_count;
   unsigned long long m_power_failure_checkpoint_bytes_cache;
   unsigned long long m_power_failure_checkpoint_bytes_register;
+  unsigned long long m_power_failure_checkpoint_bytes_aux;
 
   const struct cudaDeviceProp *m_cuda_properties;
   const shader_core_config *m_shader_config;

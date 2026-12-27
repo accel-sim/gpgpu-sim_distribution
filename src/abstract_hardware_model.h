@@ -750,6 +750,17 @@ class simt_stack {
 
   void reset();
   void launch(address_type start_pc, const simt_mask_t &active_mask);
+  void checkpoint_for_igpu();
+  bool restore_for_igpu();
+  bool recover_to_igpu_regions(const addr_vector_t &recovery_pcs,
+                               const std::vector<
+                                   std::vector<address_type>>
+                                   &reconvergence_chains,
+                               const simt_mask_t &live_mask);
+  void prepare_igpu_recovery();
+  void set_recovery_pc(address_type recovery_pc);
+  address_type get_recovery_pc() const;
+  bool mark_recovered();
   void update(simt_mask_t &thread_done, addr_vector_t &next_pc,
               address_type recvg_pc, op_type next_inst_op,
               unsigned next_inst_size, address_type next_inst_pc);
@@ -772,18 +783,26 @@ class simt_stack {
     unsigned int m_calldepth;
     simt_mask_t m_active_mask;
     address_type m_recvg_pc;
+    address_type m_recovery_pc;
     unsigned long long m_branch_div_cycle;
+    bool m_recovered_bit;
     stack_entry_type m_type;
     simt_stack_entry()
         : m_pc(-1),
           m_calldepth(0),
           m_active_mask(),
           m_recvg_pc(-1),
+          m_recovery_pc(-1),
           m_branch_div_cycle(0),
+          m_recovered_bit(false),
           m_type(STACK_ENTRY_TYPE_NORMAL){};
   };
 
   std::deque<simt_stack_entry> m_stack;
+  std::deque<simt_stack_entry> m_checkpointed_stack;
+  size_t m_tor;
+  size_t m_checkpointed_tor;
+  bool m_has_igpu_checkpoint;
 
   class gpgpu_sim *m_gpu;
 };
@@ -1858,6 +1877,9 @@ class core_t {
   class gpgpu_sim *get_gpu() { return m_gpu; }
   void execute_warp_inst_t(warp_inst_t &inst, unsigned warpId = (unsigned)-1);
   bool ptx_thread_done(unsigned hw_thread_id) const;
+  void set_igpu_recovery_pc(unsigned warp_id, address_type recovery_pc);
+  bool recover_igpu_state();
+  unsigned long long get_igpu_checkpoint_bytes() const;
   virtual void updateSIMTStack(unsigned warpId, warp_inst_t *inst);
   void initilizeSIMTStack(unsigned warp_count, unsigned warps_size);
   void deleteSIMTStack();

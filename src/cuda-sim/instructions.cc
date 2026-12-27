@@ -186,6 +186,41 @@ void ptx_thread_info::set_reg(const symbol *reg, const ptx_reg_t &value) {
   m_last_set_operand_value = value;
 }
 
+void ptx_thread_info::checkpoint_igpu_region(
+    address_type recovery_pc,
+    const std::vector<address_type> &reconvergence_chain,
+    const std::set<const symbol *> &live_in_registers) {
+  m_igpu_checkpoint_regs.clear();
+  for (const symbol *reg : live_in_registers) {
+    m_igpu_checkpoint_regs.emplace_back(reg, get_reg(reg));
+  }
+  m_igpu_recovery_pc = recovery_pc;
+  m_igpu_reconvergence_chain = reconvergence_chain;
+  m_igpu_checkpoint_valid = true;
+}
+
+bool ptx_thread_info::recover_igpu_region() {
+  if (!m_igpu_checkpoint_valid) {
+    if (m_icount != 0) return false;
+    const ptx_instruction *instruction = get_inst(m_PC);
+    if (!instruction || !instruction->get_bb()) return false;
+    const basic_block_t *block = instruction->get_bb();
+    if (!block->igpu_idempotent || m_PC != block->igpu_recovery_pc)
+      return false;
+    checkpoint_igpu_region(block->igpu_recovery_pc,
+                           block->igpu_reconvergence_chain,
+                           block->igpu_live_in);
+  }
+  for (const auto &checkpointed_reg : m_igpu_checkpoint_regs) {
+    set_reg(checkpointed_reg.first, checkpointed_reg.second);
+  }
+  m_PC = m_igpu_recovery_pc;
+  m_NPC = m_igpu_recovery_pc;
+  clearRPC();
+  m_branch_taken = false;
+  return true;
+}
+
 void ptx_thread_info::print_reg_thread(char *fname) {
   FILE *fp = fopen(fname, "w");
   assert(fp != NULL);

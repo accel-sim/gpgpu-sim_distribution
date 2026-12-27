@@ -1,0 +1,118 @@
+
+// ==========================================================
+// NVIDIA Jetson Orin Nano Super 8GB
+// Ampere SM87
+//
+// 8 SM clusters
+// 16 L2 memory subpartitions
+// 24 total network endpoints
+// ==========================================================
+
+use_map = 0;
+flit_size = 40;
+
+// Currently not used, see subnets below
+network_count = 2;
+
+
+// ==========================================================
+// Topology
+// ==========================================================
+
+topology = fly;
+k = 24;
+n = 1;
+
+
+// ==========================================================
+// Routing
+// ==========================================================
+
+routing_function = dest_tag;
+
+
+// ==========================================================
+// Flow control
+// ==========================================================
+
+num_vcs = 1;
+
+vc_buf_size = 256;
+input_buffer_size = 256;
+ejection_buffer_size = 256;
+boundary_buffer_size = 256;
+
+wait_for_tail_credit = 0;
+
+
+// ==========================================================
+// Router architecture
+// ==========================================================
+
+vc_allocator = islip;
+sw_allocator = islip;
+
+alloc_iters = 1;
+
+credit_delay = 0;
+routing_delay = 0;
+vc_alloc_delay = 1;
+sw_alloc_delay = 1;
+
+input_speedup = 1;
+output_speedup = 1;
+internal_speedup = 2.0;
+
+
+// ==========================================================
+// Traffic
+// GPGPU-Sim does not use these synthetic traffic settings
+// ==========================================================
+
+traffic = uniform;
+
+packet_size = {{1,2,3,4},{10,20}};
+packet_size_rate = {{1,1,1,1},{2,1}};
+
+
+// ==========================================================
+// Simulation
+// ==========================================================
+
+sim_type = gpgpusim;
+
+//sim_type = latency;
+
+injection_rate = 0.1;
+
+subnets = 2;
+
+
+// ==========================================================
+// Read and write subnet allocation
+// ==========================================================
+
+//use_read_write = 1;
+
+read_request_subnet = 0;
+read_reply_subnet = 1;
+
+write_request_subnet = 0;
+write_reply_subnet = 1;
+
+
+// ==========================================================
+// Virtual channel allocation
+// ==========================================================
+
+read_request_begin_vc = 0;
+read_request_end_vc = 0;
+
+write_request_begin_vc = 0;
+write_request_end_vc = 0;
+
+read_reply_begin_vc = 0;
+read_reply_end_vc = 0;
+
+write_reply_begin_vc = 0;
+write_reply_end_vc = 0;

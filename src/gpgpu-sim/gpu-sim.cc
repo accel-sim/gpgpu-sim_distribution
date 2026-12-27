@@ -770,6 +770,20 @@ void gpgpu_sim_config::reg_options(option_parser_t opp) {
       opp, "-intermittent_power_seed", OPT_UINT32, &intermittent_power_seed,
       "Random seed for intermittent power failures", "1");
   option_parser_register(
+      opp, "-jgpu_enabled", OPT_BOOL, &jgpu_enabled,
+      "Enable the jGPU full-SM checkpoint cost model", "0");
+  option_parser_register(
+      opp, "-jgpu_checkpoint_aux_bytes_per_sm", OPT_UINT64,
+      &jgpu_checkpoint_aux_bytes_per_sm,
+      "jGPU auxiliary pipeline/control checkpoint bytes per SM", "90112");
+  option_parser_register(
+      opp, "-igpu_enabled", OPT_BOOL, &igpu_enabled,
+      "Enable iGPU PTX-region recovery and checkpoint cost modeling", "0");
+  option_parser_register(
+      opp, "-igpu_checkpoint_pdom_bytes_per_sm", OPT_UINT64,
+      &igpu_checkpoint_pdom_bytes_per_sm,
+      "iGPU extended PDOM checkpoint bytes per SM", "57344");
+  option_parser_register(
       opp, "-intermittent_power_checkpoint_bandwidth", OPT_DOUBLE,
       &intermittent_power_checkpoint_bandwidth,
       "NVM checkpoint/restore bandwidth in bytes per second", "1e9");
@@ -1099,8 +1113,18 @@ gpgpu_sim::gpgpu_sim(const gpgpu_sim_config &config, gpgpu_context *ctx)
               : 0),
       m_power_failure_checkpoint_bytes_register(
           config.intermittent_power_failure_rate > 0
-              ? intermittent_power_checkpoint_register_size()
-              : 0) {
+              ? (config.igpu_enabled
+                     ? 0
+                     : intermittent_power_checkpoint_register_size())
+              : 0),
+      m_power_failure_checkpoint_bytes_aux(
+          config.igpu_enabled
+              ? config.igpu_checkpoint_pdom_bytes_per_sm *
+                    config.num_shader()
+              : config.jgpu_enabled
+                    ? config.jgpu_checkpoint_aux_bytes_per_sm *
+                          config.num_shader()
+                    : 0) {
   install_crash_handlers();
   if (m_config.intermittent_power_failure_rate > 0) {
     m_next_power_failure_time = m_power_failure_interval(m_power_failure_rng);
@@ -1360,17 +1384,36 @@ unsigned long long gpgpu_sim::intermittent_power_checkpoint_register_size()
 void gpgpu_sim::handle_intermittent_power_failure() {
   if (m_config.intermittent_power_failure_rate <= 0) return;
 
+  // The live simulator state represents the exact state restored after outage.
   const double active_simulated_seconds =
       global_cycle() * m_config.core_period;
   const double current_simulated_seconds =
       active_simulated_seconds + m_power_failure_overhead_seconds;
   if (current_simulated_seconds < m_next_power_failure_time) return;
 
+  unsigned long long checkpoint_bytes_register =
+      m_power_failure_checkpoint_bytes_register;
+  if (m_config.igpu_enabled) {
+    checkpoint_bytes_register = 0;
+    for (unsigned cluster_id = 0; cluster_id < m_config.num_cluster();
+         ++cluster_id) {
+      simt_core_cluster *cluster = m_cluster[cluster_id];
+      shader_core_ctx **cores = cluster->get_shader_cores();
+      for (unsigned core_id = 0; core_id < cluster->get_n_shader_cores();
+           ++core_id) {
+        checkpoint_bytes_register +=
+            cores[core_id]->get_igpu_checkpoint_bytes();
+      }
+    }
+    m_power_failure_checkpoint_bytes_register = checkpoint_bytes_register;
+  }
+
   const double cache_write_seconds =
       static_cast<double>(m_power_failure_checkpoint_bytes_cache) * 8 *
       m_config.intermittent_power_cache_write_seconds;
   const double register_transfer_seconds =
-      static_cast<double>(m_power_failure_checkpoint_bytes_register) /
+      static_cast<double>(checkpoint_bytes_register +
+                          m_power_failure_checkpoint_bytes_aux) /
       m_config.intermittent_power_checkpoint_bandwidth;
   const double transfer_seconds =
       register_transfer_seconds > cache_write_seconds
@@ -1380,10 +1423,29 @@ void gpgpu_sim::handle_intermittent_power_failure() {
   const double checkpoint_energy =
       static_cast<double>(m_power_failure_checkpoint_bytes_cache) *
           m_config.intermittent_power_checkpoint_energy_per_byte_cache +
-      static_cast<double>(m_power_failure_checkpoint_bytes_register) *
+      static_cast<double>(checkpoint_bytes_register +
+                          m_power_failure_checkpoint_bytes_aux) *
           m_config.intermittent_power_checkpoint_energy_per_byte_register;
   const double recovery_overhead =
       2 * transfer_seconds + m_config.intermittent_power_outage_seconds;
+
+  if (m_config.igpu_enabled) {
+    for (unsigned cluster_id = 0; cluster_id < m_config.num_cluster();
+         ++cluster_id) {
+      simt_core_cluster *cluster = m_cluster[cluster_id];
+      shader_core_ctx **cores = cluster->get_shader_cores();
+      for (unsigned core_id = 0; core_id < cluster->get_n_shader_cores();
+           ++core_id) {
+        if (!cores[core_id]->recover_igpu_state()) {
+          fprintf(stderr,
+                  "ERROR: iGPU could not reconstruct recovery state for "
+                  "shader %u at failure %llu.\n",
+                  cores[core_id]->get_sid(), m_power_failure_count + 1);
+          abort();
+        }
+      }
+    }
+  }
 
   ++m_power_failure_count;
   m_power_failure_checkpoint_energy += 2 * checkpoint_energy;
@@ -1392,10 +1454,14 @@ void gpgpu_sim::handle_intermittent_power_failure() {
   printf("INTERMITTENT_POWER_WARNING time_s=%.9f failure=%llu\n",
          current_simulated_seconds, m_power_failure_count);
   printf(
-      "INTERMITTENT_POWER_CHECKPOINT cache_bytes=%llu register_bytes=%llu "
+      "INTERMITTENT_POWER_CHECKPOINT mode=%s cache_bytes=%llu "
+      "register_bytes=%llu auxiliary_bytes=%llu "
       "save_s=%.9f outage_s=%.9f restore_s=%.9f energy_j=%.9f\n",
-      m_power_failure_checkpoint_bytes_cache,
-      m_power_failure_checkpoint_bytes_register, transfer_seconds,
+      m_config.igpu_enabled
+          ? "iGPU"
+          : m_config.jgpu_enabled ? "jGPU" : "accounting",
+      m_power_failure_checkpoint_bytes_cache, checkpoint_bytes_register,
+      m_power_failure_checkpoint_bytes_aux, transfer_seconds,
       m_config.intermittent_power_outage_seconds, transfer_seconds,
       2 * checkpoint_energy);
   fflush(stdout);
@@ -1857,7 +1923,10 @@ void gpgpu_sim::gpu_print_stat(unsigned long long streamID) {
            m_power_failure_count);
     printf("intermittent_power_checkpoint_bytes = %llu\n",
            m_power_failure_checkpoint_bytes_cache +
-               m_power_failure_checkpoint_bytes_register);
+               m_power_failure_checkpoint_bytes_register +
+               m_power_failure_checkpoint_bytes_aux);
+    printf("intermittent_power_checkpoint_aux_bytes = %llu\n",
+           m_power_failure_checkpoint_bytes_aux);
     printf("intermittent_power_checkpoint_energy_j = %.9f\n",
            m_power_failure_checkpoint_energy);
     printf("intermittent_power_overhead_seconds = %.9f\n",

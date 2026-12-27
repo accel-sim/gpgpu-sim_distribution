@@ -181,6 +181,8 @@ ptx_thread_info::ptx_thread_info(kernel_info_t &kernel) : m_kernel(kernel) {
   m_RPC_updated = false;
   m_last_was_call = false;
   m_enable_debug_trace = false;
+  m_igpu_recovery_pc = (address_type)-1;
+  m_igpu_checkpoint_valid = false;
   m_local_mem_stack_pointer = 0;
   m_gpu = NULL;
   m_last_set_operand_value = ptx_reg_t();

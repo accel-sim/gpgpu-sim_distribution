@@ -954,10 +954,19 @@ simt_stack::simt_stack(unsigned wid, unsigned warpSize, class gpgpu_sim *gpu) {
   m_warp_id = wid;
   m_warp_size = warpSize;
   m_gpu = gpu;
+  m_tor = 0;
+  m_checkpointed_tor = 0;
+  m_has_igpu_checkpoint = false;
   reset();
 }
 
-void simt_stack::reset() { m_stack.clear(); }
+void simt_stack::reset() {
+  m_stack.clear();
+  m_checkpointed_stack.clear();
+  m_tor = 0;
+  m_checkpointed_tor = 0;
+  m_has_igpu_checkpoint = false;
+}
 
 void simt_stack::launch(address_type start_pc, const simt_mask_t &active_mask) {
   reset();
@@ -967,6 +976,167 @@ void simt_stack::launch(address_type start_pc, const simt_mask_t &active_mask) {
   new_stack_entry.m_active_mask = active_mask;
   new_stack_entry.m_type = STACK_ENTRY_TYPE_NORMAL;
   m_stack.push_back(new_stack_entry);
+}
+
+void simt_stack::checkpoint_for_igpu() {
+  m_checkpointed_stack = m_stack;
+  m_checkpointed_tor = m_tor;
+  for (simt_stack_entry &entry : m_checkpointed_stack)
+    entry.m_recovered_bit = false;
+  m_has_igpu_checkpoint = !m_checkpointed_stack.empty();
+}
+
+bool simt_stack::restore_for_igpu() {
+  if (!m_has_igpu_checkpoint) return false;
+  m_stack = m_checkpointed_stack;
+  m_tor = m_checkpointed_tor;
+  for (simt_stack_entry &entry : m_stack) entry.m_recovered_bit = false;
+  return true;
+}
+
+bool simt_stack::recover_to_igpu_regions(
+    const addr_vector_t &recovery_pcs,
+    const std::vector<std::vector<address_type>> &reconvergence_chains,
+    const simt_mask_t &live_mask) {
+  if (recovery_pcs.size() != m_warp_size ||
+      reconvergence_chains.size() != m_warp_size)
+    return false;
+
+  typedef std::pair<address_type, std::vector<address_type>> region_key;
+  std::map<region_key, simt_mask_t> region_masks;
+  for (unsigned lane = 0; lane < m_warp_size; ++lane) {
+    if (!live_mask.test(lane)) continue;
+    if (recovery_pcs[lane] == (address_type)-1) return false;
+    region_masks[region_key(recovery_pcs[lane],
+                            reconvergence_chains[lane])]
+        .set(lane);
+  }
+  if (region_masks.empty()) {
+    reset();
+    return true;
+  }
+
+  struct recovery_region {
+    address_type recovery_pc;
+    std::vector<address_type> reconvergence_chain;
+    simt_mask_t active_mask;
+  };
+  struct recovery_frame {
+    recovery_frame()
+        : parent_pc((address_type)-1), parent_assigned(false), active_mask() {}
+    address_type parent_pc;
+    bool parent_assigned;
+    simt_mask_t active_mask;
+    std::vector<size_t> direct_regions;
+    std::set<address_type> children;
+  };
+
+  std::vector<recovery_region> regions;
+  std::map<address_type, recovery_frame> frames;
+  std::vector<size_t> root_regions;
+  for (const auto &region : region_masks) {
+    recovery_region entry{region.first.first, region.first.second,
+                          region.second};
+    const size_t region_index = regions.size();
+    regions.push_back(entry);
+    if (entry.reconvergence_chain.empty()) {
+      root_regions.push_back(region_index);
+      continue;
+    }
+
+    for (size_t i = 0; i < entry.reconvergence_chain.size(); ++i) {
+      const address_type frame_pc = entry.reconvergence_chain[i];
+      const address_type parent_pc =
+          i + 1 < entry.reconvergence_chain.size()
+              ? entry.reconvergence_chain[i + 1]
+              : (address_type)-1;
+      recovery_frame &frame = frames[frame_pc];
+      if (frame.parent_assigned && frame.parent_pc != parent_pc) return false;
+      frame.parent_pc = parent_pc;
+      frame.parent_assigned = true;
+      frame.active_mask |= entry.active_mask;
+      if (i == 0) frame.direct_regions.push_back(region_index);
+      if (parent_pc != (address_type)-1)
+        frames[parent_pc].children.insert(frame_pc);
+    }
+  }
+
+  m_stack.clear();
+  const auto append_frame = [&](auto &&self, address_type frame_pc) -> void {
+    const recovery_frame &frame = frames.at(frame_pc);
+    simt_stack_entry reconvergence_entry;
+    reconvergence_entry.m_pc = frame_pc;
+    reconvergence_entry.m_active_mask = frame.active_mask;
+    reconvergence_entry.m_recvg_pc = frame.parent_pc;
+    reconvergence_entry.m_recovery_pc = frame_pc;
+    m_stack.push_back(reconvergence_entry);
+
+    for (size_t region_index : frame.direct_regions) {
+      const recovery_region &region = regions[region_index];
+      if (region.recovery_pc == frame_pc) continue;
+      simt_stack_entry path_entry;
+      path_entry.m_pc = region.recovery_pc;
+      path_entry.m_active_mask = region.active_mask;
+      path_entry.m_recvg_pc = frame_pc;
+      path_entry.m_recovery_pc = region.recovery_pc;
+      m_stack.push_back(path_entry);
+    }
+    for (address_type child_pc : frame.children) self(self, child_pc);
+  };
+
+  std::vector<address_type> roots;
+  for (const auto &frame : frames) {
+    if (frame.second.parent_pc == (address_type)-1)
+      roots.push_back(frame.first);
+  }
+  for (address_type root_pc : roots) append_frame(append_frame, root_pc);
+
+  for (size_t region_index : root_regions) {
+    const recovery_region &region = regions[region_index];
+    simt_stack_entry path_entry;
+    path_entry.m_pc = region.recovery_pc;
+    path_entry.m_active_mask = region.active_mask;
+    path_entry.m_recvg_pc = (address_type)-1;
+    path_entry.m_recovery_pc = region.recovery_pc;
+    m_stack.push_back(path_entry);
+  }
+
+  if (m_stack.empty()) return false;
+
+  m_tor = m_stack.size() - 1;
+  m_checkpointed_stack = m_stack;
+  m_checkpointed_tor = m_tor;
+  m_has_igpu_checkpoint = true;
+  return true;
+}
+
+void simt_stack::set_recovery_pc(address_type recovery_pc) {
+  assert(!m_stack.empty());
+  if (m_stack.back().m_recovery_pc != recovery_pc)
+    m_stack.back().m_recovered_bit = true;
+  m_stack.back().m_recovery_pc = recovery_pc;
+}
+
+void simt_stack::prepare_igpu_recovery() {
+  if (m_stack.empty()) return;
+  simt_stack_entry &entry = m_stack.back();
+  if (entry.m_recovery_pc != (address_type)-1 &&
+      !entry.m_recovered_bit) {
+    entry.m_pc = entry.m_recovery_pc;
+    entry.m_recovered_bit = true;
+  }
+}
+
+address_type simt_stack::get_recovery_pc() const {
+  assert(!m_stack.empty());
+  return m_stack.back().m_recovery_pc;
+}
+
+bool simt_stack::mark_recovered() {
+  assert(!m_stack.empty());
+  const bool was_recovered = m_stack.back().m_recovered_bit;
+  m_stack.back().m_recovered_bit = true;
+  return was_recovered;
 }
 
 void simt_stack::resume(char *fname) {
@@ -1229,6 +1399,54 @@ bool core_t::ptx_thread_done(unsigned hw_thread_id) const {
           m_thread[hw_thread_id]->is_done());
 }
 
+void core_t::set_igpu_recovery_pc(unsigned warp_id,
+                                  address_type recovery_pc) {
+  assert(warp_id < m_warp_count);
+  m_simt_stack[warp_id]->set_recovery_pc(recovery_pc);
+}
+
+bool core_t::recover_igpu_state() {
+  for (unsigned warp_id = 0; warp_id < m_warp_count; ++warp_id) {
+    const unsigned first_thread = warp_id * m_warp_size;
+    simt_mask_t live_mask;
+    addr_vector_t recovery_pcs(m_warp_size, (address_type)-1);
+    std::vector<std::vector<address_type>> reconvergence_chains(m_warp_size);
+
+    for (unsigned lane = 0; lane < m_warp_size; ++lane) {
+      ptx_thread_info *thread = m_thread[first_thread + lane];
+      if (!thread || thread->is_done()) continue;
+      if (!thread->recover_igpu_region()) return false;
+      live_mask.set(lane);
+      recovery_pcs[lane] = thread->get_igpu_recovery_pc();
+      reconvergence_chains[lane] =
+          thread->get_igpu_reconvergence_chain();
+    }
+
+    simt_stack *stack = m_simt_stack[warp_id];
+    if (!live_mask.any()) {
+      stack->reset();
+      continue;
+    }
+    stack->checkpoint_for_igpu();
+    stack->restore_for_igpu();
+    if (!stack->recover_to_igpu_regions(recovery_pcs, reconvergence_chains,
+                                        live_mask))
+      return false;
+  }
+  return true;
+}
+
+unsigned long long core_t::get_igpu_checkpoint_bytes() const {
+  unsigned long long bytes = 0;
+  const unsigned thread_count = m_warp_count * m_warp_size;
+  for (unsigned thread_id = 0; thread_id < thread_count; ++thread_id) {
+    ptx_thread_info *thread = m_thread[thread_id];
+    if (thread && !thread->is_done())
+      bytes += thread->get_igpu_checkpoint_bytes();
+  }
+  return bytes;
+}
+
 void core_t::updateSIMTStack(unsigned warpId, warp_inst_t *inst) {
   simt_mask_t thread_done;
   addr_vector_t next_pc;
@@ -1249,6 +1467,8 @@ void core_t::updateSIMTStack(unsigned warpId, warp_inst_t *inst) {
 
 //! Get the warp to be executed using the data taken form the SIMT stack
 warp_inst_t core_t::getExecuteWarp(unsigned warpId) {
+  if (m_gpu->get_config().is_igpu_enabled())
+    m_simt_stack[warpId]->prepare_igpu_recovery();
   unsigned pc, rpc;
   m_simt_stack[warpId]->get_pdom_stack_top_info(&pc, &rpc);
   warp_inst_t wi = *(m_gpu->gpgpu_ctx->ptx_fetch_inst(pc));
